@@ -1,0 +1,188 @@
+name: scrape
+
+on:
+  schedule:
+    # Backup timer only: GitHub's cron runs late or not at all (2026-11-27 fired
+    # 9h late, 2026-11-28 never fired). The main timer is the Cloudflare Worker
+    # cron (web/worker.ts `scheduled`), which dispatches this workflow with
+    # trigger=cloudflare_cron at 13:17 and 19:17 UTC. The `gate` job makes a
+    # timer run a no-op if a scrape completed in the last 10 h.
+    - cron: "17 13 * * *"   # daily 13:17 UTC (off the hour to avoid GitHub's top-of-hour queue)
+  workflow_dispatch:
+    inputs:
+      trigger:
+        description: "Who started this run (cloudflare_cron = timer: skipped if a scrape completed in the last 10 h)"
+        required: false
+        default: manual
+  push:
+    branches: [main]
+    paths: ["**.py", "tests/**", "requirements.txt", ".github/workflows/**"]
+
+permissions:
+  contents: read
+
+# Never let two scrapes overlap; a queued run waits for the current one.
+concurrency:
+  group: scrape
+  cancel-in-progress: false
+
+jobs:
+  # Timer runs (GitHub schedule, Cloudflare cron) skip everything below when a
+  # scrape completed in the last 10 h. Manual runs always go ahead.
+  # Why 10 h: the 19:17 retry must skip after a good 13:17 run (~6 h), but the
+  # next day's 13:17 must run even after a late manual run the evening before
+  # (20 h would have skipped it and moved the daily scrape to 19:17 for good).
+  # If the check itself fails, the run goes ahead: a duplicate run is cheap, a
+  # missed day is a permanent gap in the history.
+  gate:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      IS_TIMER: ${{ github.event_name == 'schedule' || inputs.trigger == 'cloudflare_cron' }}
+    steps:
+      - id: check
+        run: |
+          if [ "$IS_TIMER" != "true" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          since=$(date -u -d '10 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          code=$(curl -sS --max-time 30 -o last.json -w '%{http_code}' -G \
+            "$SUPABASE_URL/rest/v1/scrape_runs" \
+            --data-urlencode "select=id,started_at,trigger" \
+            --data-urlencode "status=eq.completed" \
+            --data-urlencode "started_at=gte.$since" \
+            --data-urlencode "order=started_at.desc" --data-urlencode "limit=1" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY") || code=000
+          if [ "$code" = "200" ] && [ "$(jq length last.json)" -gt 0 ]; then
+            echo "Skipping: a scrape completed in the last 10 h: $(cat last.json)" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            [ "$code" = "200" ] || echo "::warning::scrape_runs check returned HTTP $code; running anyway"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+
+  scrape:
+    needs: [test, gate]
+    # Pushes only run the tests; scraping happens on a timer or manual dispatch.
+    if: github.event_name != 'push' && needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      SCRAPE_TRIGGER: ${{ github.event_name == 'schedule' && 'github_schedule' || (inputs.trigger == 'cloudflare_cron' && 'cloudflare_cron' || 'github_manual') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      # Budget stays well under timeout-minutes so the run records itself as
+      # 'aborted' cleanly instead of being killed mid-write.
+      - run: python ats_scraper.py --time-budget 1500
+
+  enrich:
+    needs: [test, gate, scrape]
+    # Runs even if the scrape failed: the queue is independent of today's scrape.
+    if: ${{ !cancelled() && needs.test.result == 'success' && github.event_name != 'push' && needs.gate.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_RPM: ${{ vars.GEMINI_RPM || '12' }}
+      # Switch the daily run to OpenAI by setting repo variable ENRICH_PROVIDER=openai
+      # and secret OPENAI_API_KEY. Unset = gemini (as before).
+      ENRICH_PROVIDER: ${{ vars.ENRICH_PROVIDER || 'gemini' }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      # Daily increments only (new/changed postings). Large backfills run locally
+      # so they don't eat the private-repo Actions minutes. 45 min (was 20) so a
+      # one-company mass edit clears in one day (Anduril, 2026-12-01: 1,710 edits,
+      # 20 min did 2,164 postings). A normal day still takes a few minutes.
+      - run: python enrich.py --time-budget 2700
+      - run: python enrich.py --progress
+
+  signals:
+    needs: [gate, scrape, enrich]
+    # Rebuild job_signals_daily from whatever today's scrape + enrich produced.
+    if: ${{ !cancelled() && github.event_name != 'push' && needs.gate.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      # One API request per refresh step (the gateway cuts one request at ~125 s);
+      # warns when a step passes 90 s. See refresh_signals.py.
+      - name: refresh signals
+        run: python refresh_signals.py
+      # Privacy page promise: sign-ups that never chose a username are deleted after
+      # 7 days (schema_auth.sql). Never fails the run; warns if the function is missing.
+      - name: purge unfinished sign-ups
+        if: ${{ !cancelled() }}
+        run: |
+          code=$(curl -sS --max-time 60 -o purge.json -w '%{http_code}' \
+            -X POST "$SUPABASE_URL/rest/v1/rpc/purge_unfinished_signups" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Content-Type: application/json" -d '{"p_days": 7}')
+          if [ "$code" != "200" ]; then
+            echo "::warning::purge_unfinished_signups returned HTTP $code (schema_auth.sql not applied?): $(head -c 300 purge.json)"
+            exit 0
+          fi
+          echo "Unfinished sign-ups deleted: $(cat purge.json)" >> "$GITHUB_STEP_SUMMARY"
+      # Supabase Pro (since 2026-11-28) includes 8 GB of disk; past that it bills
+      # extra or (spend cap on) can go read-only = scrape gaps. Warn at 6 GB, fail
+      # the run at 7 GB so GitHub emails a failure well before the limit.
+      - name: database size
+        if: ${{ !cancelled() }}
+        run: |
+          code=$(curl -sS --max-time 30 -o size.json -w '%{http_code}' \
+            -X POST "$SUPABASE_URL/rest/v1/rpc/db_size" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Content-Type: application/json" -d '{}')
+          if [ "$code" != "200" ]; then
+            echo "::warning::db_size() returned HTTP $code (not applied in Supabase yet?): $(head -c 300 size.json)"
+            exit 0
+          fi
+          mb=$(jq -r .mb size.json)
+          echo "Database size: $mb MB"
+          echo "Database size: **$mb MB** of 8 GB (Supabase Pro)" >> "$GITHUB_STEP_SUMMARY"
+          if awk -v m="$mb" 'BEGIN { exit !(m >= 7000) }'; then
+            echo "::error::Database is $mb MB of the 8 GB included in Supabase Pro. Trim data or plan for extra disk."
+            exit 1
+          elif awk -v m="$mb" 'BEGIN { exit !(m >= 6000) }'; then
+            echo "::warning::Database is $mb MB of 8 GB (Supabase Pro)."
+          fi

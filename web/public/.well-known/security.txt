@@ -1,0 +1,6 @@
+# Security contact for getreqcheck.com (RFC 9116).
+# Please report security problems with the site here. We read every report.
+Contact: mailto:security@getreqcheck.com
+Expires: 2027-11-28T00:00:00.000Z
+Preferred-Languages: en
+Canonical: https://getreqcheck.com/.well-known/security.txt

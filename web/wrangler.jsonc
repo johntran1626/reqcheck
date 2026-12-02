@@ -1,0 +1,60 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"main": "worker.ts", // OpenNext handler + page cache (see worker.ts)
+	"name": "reqcheck",
+	"compatibility_date": "2026-11-28",
+	"compatibility_flags": [
+		"nodejs_compat",
+		"global_fetch_strictly_public"
+	],
+	// Daily scrape timer: worker.ts `scheduled` starts the GitHub workflow
+	// scrape.yml (GitHub's own cron is unreliable). 19:17 = same-day retry; the
+	// workflow skips itself if a scrape completed in the last 10 h.
+	"triggers": { "crons": ["17 13 * * *", "17 19 * * *", "17 16 1,15 * *"] },
+	// TURNSTILE_SITE_KEY: public key of the "reqcheck request" Turnstile widget
+	// ("Request this company" on /check). Its secret is TURNSTILE_SECRET_KEY.
+	"vars": { "GH_REPO": "johntran1626/truereq", "TURNSTILE_SITE_KEY": "0x4AAAAAAGX3v0qp0uqYLQFp" },
+	// Secrets (`npx wrangler secret put <NAME>`): GH_DISPATCH_TOKEN, TURNSTILE_SECRET_KEY.
+
+	// Workers Logs (dashboard: Workers > reqcheck > Observability). Kept here so a
+	// `wrangler deploy` does not switch the dashboard setting off again.
+	"observability": {
+		"logs": { "enabled": true, "head_sampling_rate": 1, "invocation_logs": true, "persist": true },
+		"traces": { "enabled": false, "head_sampling_rate": 1, "persist": true }
+	},
+
+	// Deployed version id: part of the page cache key in worker.ts.
+	"version_metadata": { "binding": "CF_VERSION_METADATA" },
+	"assets": {
+		"directory": ".open-next/assets",
+		"binding": "ASSETS"
+	},
+	// Public addresses (zone getreqcheck.com is on this Cloudflare account).
+	// workers.dev is off on purpose: one public address (no duplicate pages in
+	// search engines).
+	"workers_dev": false,
+	"preview_urls": false,
+	"routes": [
+		{ "pattern": "getreqcheck.com", "custom_domain": true },
+		{ "pattern": "www.getreqcheck.com", "custom_domain": true }
+	],
+	// Postgres via Hyperdrive (Workers can't verify Supabase's private-CA cert
+	// directly). Origin: Supabase pooler, session port 5432, user web_reader.
+	"hyperdrive": [
+		{
+			"binding": "HYPERDRIVE",
+			"id": "<hyperdrive-id>",
+			// Required by the local emulator only; never used (local dev reads
+			// DATABASE_URL first, see lib/db.ts). No secrets in this file.
+			"localConnectionString": "postgres://unused@localhost:5432/postgres"
+		}
+	],
+	"services": [
+		{
+			// Self-reference service binding, the service name must match the worker name
+			// see https://opennext.js.org/cloudflare/caching
+			"binding": "WORKER_SELF_REFERENCE",
+			"service": "reqcheck"
+		}
+	]
+}

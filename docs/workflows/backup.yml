@@ -1,0 +1,62 @@
+name: backup
+
+# Weekly off-site copy of the history tables to Cloudflare R2 (bucket
+# reqcheck-backups, lifecycle rule deletes objects after 60 days, so ~8 weekly
+# copies are kept). Independent of Supabase's own 7-day backups.
+on:
+  schedule:
+    - cron: "47 15 * * 0"   # Sundays 15:47 UTC, after the 13:17 daily scrape
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      AWS_DEFAULT_REGION: auto
+      # Newer AWS CLI versions send checksum headers R2 may reject; only send them when required.
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      BUCKET: reqcheck-backups
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Check secrets
+        run: |
+          for v in SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY R2_ENDPOINT; do
+            if [ -z "${!v}" ]; then echo "::error::secret for $v is missing"; exit 1; fi
+          done
+      - name: Export tables
+        run: python backup_export.py --out backup
+      - name: Upload to R2
+        run: |
+          prefix="weekly/$(date -u +%Y-%m-%d)"
+          aws s3 cp backup/ "s3://$BUCKET/$prefix/" --recursive --endpoint-url "$R2_ENDPOINT" --only-show-errors
+          # Verify: every local file is in the bucket with the same size.
+          aws s3 ls "s3://$BUCKET/$prefix/" --endpoint-url "$R2_ENDPOINT" > listing.txt
+          cat listing.txt
+          for f in backup/*; do
+            name=$(basename "$f"); size=$(stat -c %s "$f")
+            if ! awk -v n="$name" -v s="$size" '$4==n && $3==s {found=1} END {exit !found}' listing.txt; then
+              echo "::error::$name missing or wrong size in R2"; exit 1
+            fi
+          done
+          echo "uploaded $(ls backup | wc -l) files to $BUCKET/$prefix/"
+          echo "### Backup $prefix" >> "$GITHUB_STEP_SUMMARY"
+          python -c "import json;m=json.load(open('backup/manifest.json'));print('\n'.join(f'- {t}: {i[\"rows\"]:,} rows, {i[\"bytes\"]/1e6:.1f} MB' for t,i in m['tables'].items()))" >> "$GITHUB_STEP_SUMMARY"

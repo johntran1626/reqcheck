@@ -1,0 +1,25 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# python
+.venv/
+__pycache__/
+*.pyc
+
+# os / editor
+.DS_Store
+.vscode/
+.idea/
+
+# local-only agent instructions
+CLAUDE.md
+CLAUDE.local.md
+
+# discovery review file (regenerated each run)
+discovered.csv
+compare_results/
+
+# Common Crawl index + probe cache (discover_boards.py commoncrawl)
+.cache/
